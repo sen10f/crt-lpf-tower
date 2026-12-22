@@ -581,13 +581,30 @@ private:
     }
 
     static drmModeModeInfo pickMode(const drmModeConnector* conn, int reqW, int reqH) {
-        if (reqW > 0 && reqH > 0) {
+        auto findSize = [&](int w, int h, drmModeModeInfo& out) -> bool {
+            int bestIdx = -1;
             for (int i = 0; i < conn->count_modes; ++i) {
-                if (conn->modes[i].hdisplay == reqW && conn->modes[i].vdisplay == reqH) {
-                    return conn->modes[i];
+                const auto& m = conn->modes[i];
+                if (m.hdisplay == w && m.vdisplay == h) {
+                    if (bestIdx < 0 || (m.vrefresh == 60 && conn->modes[bestIdx].vrefresh != 60)) {
+                        bestIdx = i;
+                    }
                 }
             }
+            if (bestIdx >= 0) {
+                out = conn->modes[bestIdx];
+                return true;
+            }
+            return false;
+        };
+
+        drmModeModeInfo chosen{};
+        if (reqW > 0 && reqH > 0 && findSize(reqW, reqH, chosen)) {
+            return chosen;
         }
+        // Default: 480p (720x480 -> fallback 640x480 -> preferred -> first mode)
+        if (findSize(720, 480, chosen)) return chosen;
+        if (findSize(640, 480, chosen)) return chosen;
         for (int i = 0; i < conn->count_modes; ++i) {
             if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) {
                 return conn->modes[i];

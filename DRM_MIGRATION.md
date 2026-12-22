@@ -39,8 +39,8 @@ make smoke
 # 上・中・下のポートを明示指定（例: DP-2=上, DP-3=中, DP-4=下）
 ./run-drm.sh --connectors DP-2,DP-3,DP-4
 
-# 解像度を指定したい場合（例: HDMI-AV変換器向けに 1280x720 や 640x480）
-./run-drm.sh --connectors DP-2,DP-3,DP-4 --mode 1280x720
+# 解像度を変更したい場合（既定は 480p: 720x480 → 640x480 → preferred）
+./run-drm.sh --connectors DP-2,DP-3,DP-4 --mode 640x480
 
 # HUD無しで起動
 ./run-drm.sh --connectors DP-2,DP-3,DP-4 --no-hud
