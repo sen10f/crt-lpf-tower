@@ -1,0 +1,410 @@
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::atomic<bool> gStop{false};
+
+void onSignal(int) {
+    gStop.store(true, std::memory_order_relaxed);
+}
+
+enum class WallLayout { Mirror, Grid2x2, VStack, HStack };
+
+const char* connectorTypeName(uint32_t type) {
+    switch (type) {
+        case DRM_MODE_CONNECTOR_VGA:         return "VGA";
+        case DRM_MODE_CONNECTOR_DVII:        return "DVI-I";
+        case DRM_MODE_CONNECTOR_DVID:        return "DVI-D";
+        case DRM_MODE_CONNECTOR_DVIA:        return "DVI-A";
+        case DRM_MODE_CONNECTOR_Composite:   return "Composite";
+        case DRM_MODE_CONNECTOR_SVIDEO:      return "SVIDEO";
+        case DRM_MODE_CONNECTOR_LVDS:        return "LVDS";
+        case DRM_MODE_CONNECTOR_Component:   return "Component";
+        case DRM_MODE_CONNECTOR_DisplayPort: return "DP";
+        case DRM_MODE_CONNECTOR_HDMIA:       return "HDMI-A";
+        case DRM_MODE_CONNECTOR_HDMIB:       return "HDMI-B";
+        case DRM_MODE_CONNECTOR_TV:          return "TV";
+        case DRM_MODE_CONNECTOR_eDP:         return "eDP";
+        case DRM_MODE_CONNECTOR_DSI:         return "DSI";
+        default:                             return "Unknown";
+    }
+}
+
+std::string connectorName(const drmModeConnector* c) {
+    return std::string(connectorTypeName(c->connector_type)) + "-" + std::to_string(c->connector_type_id);
+}
+
+std::vector<std::string> splitComma(const std::string& s) {
+    std::vector<std::string> out;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) out.push_back(item);
+    }
+    return out;
+}
+
+struct DumbBuf {
+    uint32_t w = 0, h = 0, stride = 0, size = 0, handle = 0, fbId = 0;
+    uint8_t* map = nullptr;
+
+    bool create(int fd, uint32_t width, uint32_t height) {
+        w = width;
+        h = height;
+        drm_mode_create_dumb creq{};
+        creq.width = w;
+        creq.height = h;
+        creq.bpp = 32;
+        if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) return false;
+        handle = creq.handle;
+        stride = creq.pitch;
+        size = creq.size;
+        if (drmModeAddFB(fd, w, h, 24, 32, stride, handle, &fbId) != 0) {
+            destroy(fd);
+            return false;
+        }
+        drm_mode_map_dumb mreq{};
+        mreq.handle = handle;
+        if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+            destroy(fd);
+            return false;
+        }
+        void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mreq.offset);
+        if (p == MAP_FAILED) {
+            destroy(fd);
+            return false;
+        }
+        map = static_cast<uint8_t*>(p);
+        std::memset(map, 0, size);
+        return true;
+    }
+
+    void destroy(int fd) {
+        if (map && size > 0) { munmap(map, size); map = nullptr; }
+        if (fbId != 0) { drmModeRmFB(fd, fbId); fbId = 0; }
+        if (handle != 0) {
+            drm_mode_destroy_dumb dreq{};
+            dreq.handle = handle;
+            drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+            handle = 0;
+        }
+        w = h = stride = size = 0;
+    }
+};
+
+struct Output {
+    std::string name;
+    uint32_t connId = 0;
+    uint32_t crtcId = 0;
+    drmModeModeInfo mode{};
+    drmModeCrtc* savedCrtc = nullptr;
+    std::array<DumbBuf, 2> bufs{};
+    int backIdx = 0;
+    bool modeSet = false;
+    bool flipPending = false;
+    std::vector<int> srcXMap;
+};
+
+void onPageFlip(int, unsigned int, unsigned int, unsigned int, void* data) {
+    auto* o = static_cast<Output*>(data);
+    if (o) o->flipPending = false;
+}
+
+bool readExact(int fd, uint8_t* dst, size_t nbytes) {
+    size_t got = 0;
+    while (got < nbytes && !gStop.load(std::memory_order_relaxed)) {
+        ssize_t r = read(fd, dst + got, nbytes - got);
+        if (r == 0) return false;  // EOF
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        got += static_cast<size_t>(r);
+    }
+    return got == nbytes;
+}
+
+void blitSubRect(const uint32_t* src, int srcW, int srcH,
+                 int subX, int subY, int subW, int subH,
+                 uint32_t* dst, int dstW, int dstH, int dstStridePx,
+                 const std::vector<int>& xMap) {
+    for (int y = 0; y < dstH; ++y) {
+        int sy = subY + (y * subH) / dstH;
+        sy = std::max(0, std::min(srcH - 1, sy));
+        const uint32_t* sRow = src + static_cast<size_t>(sy) * static_cast<size_t>(srcW);
+        uint32_t* dRow = dst + static_cast<size_t>(y) * static_cast<size_t>(dstStridePx);
+        for (int x = 0; x < dstW; ++x) {
+            dRow[x] = sRow[xMap[static_cast<size_t>(x)]] & 0x00FFFFFFu;
+        }
+    }
+    (void)subX;
+    (void)subW;
+}
+
+drmModeModeInfo pickMode(const drmModeConnector* conn, int reqW, int reqH) {
+    auto findSize = [&](int w, int h, drmModeModeInfo& out) -> bool {
+        int best = -1;
+        for (int i = 0; i < conn->count_modes; ++i) {
+            const auto& m = conn->modes[i];
+            if (m.hdisplay == w && m.vdisplay == h) {
+                if (best < 0 || (m.vrefresh == 60 && conn->modes[best].vrefresh != 60)) best = i;
+            }
+        }
+        if (best >= 0) { out = conn->modes[best]; return true; }
+        return false;
+    };
+    drmModeModeInfo chosen{};
+    if (reqW > 0 && reqH > 0 && findSize(reqW, reqH, chosen)) return chosen;
+    if (findSize(720, 480, chosen)) return chosen;
+    if (findSize(640, 480, chosen)) return chosen;
+    for (int i = 0; i < conn->count_modes; ++i) {
+        if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED) return conn->modes[i];
+    }
+    return conn->modes[0];
+}
+
+uint32_t pickCrtc(int fd, const drmModeRes* res, const drmModeConnector* conn,
+                  const std::vector<uint32_t>& used) {
+    auto isUsed = [&](uint32_t id) {
+        return std::find(used.begin(), used.end(), id) != used.end();
+    };
+    if (conn->encoder_id != 0) {
+        if (drmModeEncoder* enc = drmModeGetEncoder(fd, conn->encoder_id)) {
+            uint32_t cur = enc->crtc_id;
+            drmModeFreeEncoder(enc);
+            if (cur != 0 && !isUsed(cur)) return cur;
+        }
+    }
+    for (int e = 0; e < conn->count_encoders; ++e) {
+        drmModeEncoder* enc = drmModeGetEncoder(fd, conn->encoders[e]);
+        if (!enc) continue;
+        uint32_t mask = enc->possible_crtcs;
+        drmModeFreeEncoder(enc);
+        for (int c = 0; c < res->count_crtcs; ++c) {
+            if ((mask & (1u << c)) && !isUsed(res->crtcs[c])) return res->crtcs[c];
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string cardPath = "/dev/dri/card0";
+    std::vector<std::string> reqConns;
+    int inW = 640, inH = 480;
+    int modeW = 0, modeH = 0;
+    WallLayout layout = WallLayout::Mirror;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--card") == 0 && i + 1 < argc) {
+            cardPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--connectors") == 0 && i + 1 < argc) {
+            reqConns = splitComma(argv[++i]);
+        } else if (std::strcmp(argv[i], "--in") == 0 && i + 1 < argc) {
+            std::sscanf(argv[++i], "%dx%d", &inW, &inH);
+        } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+            std::sscanf(argv[++i], "%dx%d", &modeW, &modeH);
+        } else if (std::strcmp(argv[i], "--layout") == 0 && i + 1 < argc) {
+            std::string l = argv[++i];
+            if (l == "grid") layout = WallLayout::Grid2x2;
+            else if (l == "vstack") layout = WallLayout::VStack;
+            else if (l == "hstack") layout = WallLayout::HStack;
+            else layout = WallLayout::Mirror;
+        }
+    }
+
+    if (inW <= 0 || inH <= 0) {
+        std::cerr << "Invalid --in size\n";
+        return 1;
+    }
+
+    signal(SIGINT, onSignal);
+    signal(SIGTERM, onSignal);
+
+    int fd = open(cardPath.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        std::perror(("open " + cardPath).c_str());
+        return 1;
+    }
+    drmModeRes* res = drmModeGetResources(fd);
+    if (!res) {
+        std::cerr << "drmModeGetResources failed\n";
+        close(fd);
+        return 1;
+    }
+
+    std::vector<drmModeConnector*> connected;
+    for (int i = 0; i < res->count_connectors; ++i) {
+        drmModeConnector* c = drmModeGetConnector(fd, res->connectors[i]);
+        if (!c) continue;
+        if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) connected.push_back(c);
+        else drmModeFreeConnector(c);
+    }
+
+    std::vector<drmModeConnector*> chosen;
+    if (!reqConns.empty()) {
+        for (const auto& name : reqConns) {
+            for (auto* c : connected) {
+                if (connectorName(c) == name) { chosen.push_back(c); break; }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < connected.size() && i < 4; ++i) chosen.push_back(connected[i]);
+    }
+
+    std::vector<Output> outputs;
+    std::vector<uint32_t> usedCrtcs;
+    for (auto* c : chosen) {
+        uint32_t crtc = pickCrtc(fd, res, c, usedCrtcs);
+        if (crtc == 0) continue;
+        Output o;
+        o.name = connectorName(c);
+        o.connId = c->connector_id;
+        o.crtcId = crtc;
+        o.mode = pickMode(c, modeW, modeH);
+        o.savedCrtc = drmModeGetCrtc(fd, crtc);
+        if (!o.bufs[0].create(fd, o.mode.hdisplay, o.mode.vdisplay) ||
+            !o.bufs[1].create(fd, o.mode.hdisplay, o.mode.vdisplay)) {
+            o.bufs[0].destroy(fd);
+            o.bufs[1].destroy(fd);
+            if (o.savedCrtc) drmModeFreeCrtc(o.savedCrtc);
+            continue;
+        }
+        usedCrtcs.push_back(crtc);
+        std::cerr << "  OUT[" << outputs.size() << "] -> " << o.name
+                  << " (" << o.mode.hdisplay << "x" << o.mode.vdisplay
+                  << "@" << o.mode.vrefresh << "Hz)\n";
+        outputs.push_back(std::move(o));
+    }
+
+    for (auto* c : connected) drmModeFreeConnector(c);
+    drmModeFreeResources(res);
+
+    if (outputs.empty()) {
+        std::cerr << "No connected DRM outputs available.\n";
+        close(fd);
+        return 1;
+    }
+
+    // Precompute sub-rect + X lookup table per output
+    struct SubRect { int x, y, w, h; };
+    std::vector<SubRect> subRects(outputs.size());
+    const int nOut = static_cast<int>(outputs.size());
+    for (int i = 0; i < nOut; ++i) {
+        SubRect sr{0, 0, inW, inH};
+        if (layout == WallLayout::Grid2x2) {
+            int col = i % 2;
+            int row = (i / 2) % 2;
+            sr = {col * (inW / 2), row * (inH / 2), std::max(1, inW / 2), std::max(1, inH / 2)};
+        } else if (layout == WallLayout::VStack) {
+            int sliceH = std::max(1, inH / nOut);
+            sr = {0, i * sliceH, inW, sliceH};
+        } else if (layout == WallLayout::HStack) {
+            int sliceW = std::max(1, inW / nOut);
+            sr = {i * sliceW, 0, sliceW, inH};
+        }
+        subRects[static_cast<size_t>(i)] = sr;
+
+        auto& o = outputs[static_cast<size_t>(i)];
+        int dw = static_cast<int>(o.mode.hdisplay);
+        o.srcXMap.resize(static_cast<size_t>(dw));
+        for (int x = 0; x < dw; ++x) {
+            int sx = sr.x + (x * sr.w) / dw;
+            o.srcXMap[static_cast<size_t>(x)] = std::max(0, std::min(inW - 1, sx));
+        }
+    }
+
+    std::vector<uint32_t> frameBuf(static_cast<size_t>(inW) * static_cast<size_t>(inH));
+    const size_t frameBytes = frameBuf.size() * sizeof(uint32_t);
+
+    auto waitFlips = [&](int maxMs) {
+        drmEventContext ev{};
+        ev.version = DRM_EVENT_CONTEXT_VERSION;
+        ev.page_flip_handler = onPageFlip;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+        while (true) {
+            bool any = false;
+            for (const auto& o : outputs) if (o.flipPending) any = true;
+            if (!any) break;
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            int rem = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            pollfd pfd{fd, POLLIN, 0};
+            if (poll(&pfd, 1, std::max(1, rem)) > 0 && (pfd.revents & POLLIN)) {
+                drmHandleEvent(fd, &ev);
+            } else {
+                break;
+            }
+        }
+    };
+
+    while (!gStop.load(std::memory_order_relaxed)) {
+        if (!readExact(STDIN_FILENO, reinterpret_cast<uint8_t*>(frameBuf.data()), frameBytes)) {
+            break;
+        }
+        waitFlips(20);
+
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            auto& o = outputs[i];
+            if (o.flipPending) continue;
+            auto& b = o.bufs[o.backIdx];
+            const auto& sr = subRects[i];
+            int stridePx = static_cast<int>(b.stride / sizeof(uint32_t));
+            blitSubRect(frameBuf.data(), inW, inH, sr.x, sr.y, sr.w, sr.h,
+                        reinterpret_cast<uint32_t*>(b.map),
+                        static_cast<int>(b.w), static_cast<int>(b.h), stridePx, o.srcXMap);
+
+            if (!o.modeSet) {
+                if (drmModeSetCrtc(fd, o.crtcId, b.fbId, 0, 0, &o.connId, 1, &o.mode) == 0) {
+                    o.modeSet = true;
+                    o.backIdx ^= 1;
+                }
+            } else {
+                if (drmModePageFlip(fd, o.crtcId, b.fbId, DRM_MODE_PAGE_FLIP_EVENT, &o) == 0) {
+                    o.flipPending = true;
+                    o.backIdx ^= 1;
+                } else {
+                    drmModeSetCrtc(fd, o.crtcId, b.fbId, 0, 0, &o.connId, 1, &o.mode);
+                    o.backIdx ^= 1;
+                }
+            }
+        }
+    }
+
+    waitFlips(50);
+    for (auto& o : outputs) {
+        if (o.savedCrtc) {
+            drmModeSetCrtc(fd, o.savedCrtc->crtc_id, o.savedCrtc->buffer_id,
+                           o.savedCrtc->x, o.savedCrtc->y, &o.connId, 1, &o.savedCrtc->mode);
+            drmModeFreeCrtc(o.savedCrtc);
+        }
+        o.bufs[0].destroy(fd);
+        o.bufs[1].destroy(fd);
+    }
+    close(fd);
+    return 0;
+}
