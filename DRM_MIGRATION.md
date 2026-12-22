@@ -1,76 +1,71 @@
 # Linux / DRM-KMS 移行ガイド
 
-3台縦積みモノクロCRT展示機を Windows から Linux（DRM/KMS 直出し）へ移行するための手順と設計メモ。
+3台縦積みモノクロCRT展示機を Windows から Linux（Debian 13 Minimal / DRM-KMS 3-CRTC 直出し）で稼働させる手順。
 
 ## 1. 推奨ディストロ
+- **Debian 13 (Trixie) Minimal**（Netinst・デスクトップ環境なし・SSH server ON）
+- 3台同時出力には 3 CRTC 以上を持つ GPU（例: 4x DP の NVIDIA + `nouveau`、Intel N100/Core i、AMD APU 等）
 
-### 本命: **Debian 12 (Bookworm) / 13 (Trixie) Minimal**（Netinst・デスクトップ環境なし）
-- **長期展示の安定性**: ローリング更新による破損リスクがなく、電源断からの復旧も堅牢
-- **完全ヘッドレス構成**: X11 / Wayland / デスクトップマネージャを入れず、TTY + DRM/KMS のみで起動可能
-- **パッケージ整備**: `libsdl2-dev` / `libdrm-dev` / `libasound2-dev` が `apt` 一発で揃う
-- **無人運用**: `systemd` サービス1つで電源ON→自動起動→展示開始まで完結
-
-※最新GPUや特殊なHDMI-AV変換器で最新カーネルが必須な場合のみ **Arch Linux (Minimal)** を検討。
-
-### ハードウェア要件（重要）
-- **x86_64 ミニPC推奨**（Intel N100 / N97 / Core i系・AMD Ryzen APU 等）
-  - 3台のCRT同時出力には **3 CRTC 以上**（3画面同時独立出力対応GPU）が必要
-  - Raspberry Pi 4/5 は同時3系統の独立出力に制約が多いため、3台構成は x86_64 ミニPC + HDMI→AV変換器×3 が最も確実
-
-## 2. セットアップ（Debian Minimal）
-
+## 2. セットアップ（Debian 側）
 ```bash
-# 必要ツール & ライブラリ
 sudo apt update
-sudo apt install -y git build-essential pkg-config libsdl2-dev libdrm-dev libasound2-dev libdrm-tests
-
-# 非rootで DRM/KMS・オーディオを触るためのグループ追加（再ログイン反映）
+sudo apt install -y git build-essential pkg-config libsdl2-dev libdrm-dev libasound2-dev libdrm-tests alsa-utils
 sudo usermod -aG video,render,audio,input $USER
+sudo reboot
+```
+音声の初期ミュート解除（3.5mm アナログ出力）:
+```bash
+amixer -c 0 sset Master 85% unmute
+sudo alsactl store
 ```
 
-## 3. リポジトリ取得 & 動作確認
-
+## 3. ビルド & 3台同時 DRM/KMS 起動
 ```bash
 git clone https://github.com/sen10f/crt-lpf-tower.git
 cd crt-lpf-tower
 make smoke
 ```
 
-接続中のDRMコネクタ・CRTC・対応モード確認:
+接続中のコネクタ名を確認:
 ```bash
-ls /sys/class/drm/
-modetest -c
+./build/lpf-tower-drm --list-connectors
 ```
 
-## 4. DRM/KMS 3台同時出力のアーキテクチャ方針
+起動例:
+```bash
+# 接続中ポートを自動割当（最大3台）
+./run-drm.sh
 
-### 注意点: SDL2 `kmsdrm` の制約
-- `SDL_VIDEODRIVER=kmsdrm ./build/lpf-tower` で単画面の KMSDRM 起動は可能だが、**SDL2 の `kmsdrm` バックエンドは基本1ディスプレイ/1ウィンドウ制約**がある。
+# 上・中・下のポートを明示指定（例: DP-2=上, DP-3=中, DP-4=下）
+./run-drm.sh --connectors DP-2,DP-3,DP-4
 
-### 推奨構成: `libdrm` 3-CRTC フロントエンド (`src/main_drm.cpp`)
-本エンジンのコアは **SDL2・OS完全非依存の純C++17ヘッダ** として分離済み:
-- `src/dsp.hpp` / `src/engine.hpp` (`SedimentEngine`): 48kHz float32 ステレオ生成＆物理演算
-- `src/renderer.hpp` (`MonochromeCrtRenderer`): 320×240×3 の ARGB8888 バッファ生成
-- `src/params.hpp` (`ControlState` / `ConfigManager`): `params.cfg` ホットリロード＆プリセット補間
+# 解像度を指定したい場合（例: HDMI-AV変換器向けに 1280x720 や 640x480）
+./run-drm.sh --connectors DP-2,DP-3,DP-4 --mode 1280x720
 
-したがって Linux DRM/KMS 移行時は、**表示と音声の入口だけ差し替えればコア一切変更なしで移行可能**:
-1. **映像出力**: `libdrm` (`/dev/dri/card0`) を開き、接続された3つのコネクタ (`HDMI-A-1/2/3` や `DP-1/2/3`) に別々の CRTC + Dumb Buffer (ダブルバッファ) を割り当て、`renderer.pixels(0..2)` を各バッファへスケーリング/オフセット転送し `drmModePageFlip`（VSync同期）
-2. **音声出力**: SDL2 Audio のみ (`SDL_Init(SDL_INIT_AUDIO)`、映像ドライバ不要) または ALSA (`libasound`)
-3. **ライブ調整**: `params.cfg` のホットリロードがそのまま動くため、別PCから SSH 越しに `params.cfg` を編集するだけで実機CRT 3台をリアルタイム調整可能（または Web/TUI パネルを追加）
+# HUD無しで起動
+./run-drm.sh --connectors DP-2,DP-3,DP-4 --no-hud
+```
 
-## 5. 展示機自動起動（`systemd` 雛形）
+### 実行中の操作（SSH または本体キーボード）
+- `k`: 手動キック / `h`: HUD ON/OFF / `l`: 3台アライメントグリッド ON/OFF
+- `e`: ランダムシード再抽選 / `m`: ミュート / `p` or `Space`: 一時停止
+- `1`–`5`: プリセット読込 / `n`: 自動モーフィング ON/OFF
+- `q` / `Esc` / `Ctrl+C`: 安全終了（起動前のTTY画面を自動復元）
+- 別ターミナルから `params.cfg` を編集・保存すると0.2秒以内に3台CRTへ即時ホットリロード
 
+## 4. 展示機自動起動（`systemd` 雛形）
 ```ini
 # /etc/systemd/system/lpf-tower.service
 [Unit]
-Description=LPF Tower 3xCRT Installation
+Description=LPF Tower 3xCRT DRM/KMS Installation
 After=sound.target systemd-udev-settle.service
 
 [Service]
 Type=simple
 User=youruser
 WorkingDirectory=/home/youruser/crt-lpf-tower
-ExecStart=/home/youruser/crt-lpf-tower/build/lpf-tower --raw --no-panel
+Environment=SDL_AUDIODRIVER=alsa
+ExecStart=/home/youruser/crt-lpf-tower/build/lpf-tower-drm --connectors DP-2,DP-3,DP-4 --no-hud
 Restart=always
 RestartSec=2
 
