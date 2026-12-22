@@ -53,14 +53,11 @@ fi
 
 [ -n "$URL" ] || usage
 
-for cmd in ffmpeg; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "Missing '$cmd'. Install with: sudo apt update && sudo apt install -y ffmpeg yt-dlp" >&2
-        exit 1
-    fi
-done
+if ! command -v ffmpeg >/dev/null 2>&1; then
+    echo "Missing 'ffmpeg'. Install with: sudo apt update && sudo apt install -y ffmpeg yt-dlp" >&2
+    exit 1
+fi
 
-# Choose pipe decode size matched to layout (keeps 4-screen CPU load light at 480p)
 case "$LAYOUT" in
     grid)   IN_W=960;  IN_H=720  ;;
     vstack) IN_W=480;  IN_H=1440 ;;
@@ -68,24 +65,54 @@ case "$LAYOUT" in
     *)      IN_W=640;  IN_H=480  ;;
 esac
 
-# Resolve YouTube URL via yt-dlp (handles both combined and split video+audio streams)
+DRM_ARGS=(--in "${IN_W}x${IN_H}" --layout "$LAYOUT")
+[ -n "$CONNECTORS" ] && DRM_ARGS+=(--connectors "$CONNECTORS")
+[ -n "$MODE" ] && DRM_ARGS+=(--mode "$MODE")
+[ "$LABEL" -eq 1 ] && DRM_ARGS+=(--label)
+
 VURL="$URL"
 AURL=""
+USE_YTDLP_PIPE=0
+FMT="bv*[height<=720][vcodec^=avc]+ba/b[height<=720]/bv*[height<=720]+ba/b"
+
 if [[ "$URL" =~ ^https?:// ]]; then
     if ! command -v yt-dlp >/dev/null 2>&1; then
-        echo "Missing 'yt-dlp'. Install with: sudo apt update && sudo apt install -y ffmpeg yt-dlp" >&2
+        echo "Missing 'yt-dlp'. Install latest binary into /usr/local/bin/yt-dlp" >&2
         exit 1
     fi
-    echo "Resolving stream via yt-dlp ..."
-    mapfile -t URLS < <(yt-dlp --no-playlist -f "bv*[height<=720][vcodec^=avc]+ba/b[height<=720]/bv*[height<=720]+ba/b" -g "$URL")
-    if [ "${#URLS[@]}" -eq 0 ]; then
-        echo "Failed to resolve stream URL from yt-dlp." >&2
-        exit 1
+    echo "Resolving stream via yt-dlp ($(yt-dlp --version)) ..."
+    URLS=()
+    for extra in "" "youtube:player_client=android_vr" "youtube:player_client=tv,web"; do
+        if [ -n "$extra" ]; then
+            mapfile -t URLS < <(yt-dlp --no-playlist --extractor-args "$extra" -f "$FMT" -g "$URL" 2>/dev/null || true)
+        else
+            mapfile -t URLS < <(yt-dlp --no-playlist -f "$FMT" -g "$URL" 2>/dev/null || true)
+        fi
+        if [ "${#URLS[@]}" -ge 1 ] && [ -n "${URLS[0]}" ]; then
+            break
+        fi
+    done
+
+    if [ "${#URLS[@]}" -ge 1 ] && [ -n "${URLS[0]}" ]; then
+        VURL="${URLS[0]}"
+        if [ "${#URLS[@]}" -ge 2 ] && [ -n "${URLS[1]}" ]; then
+            AURL="${URLS[1]}"
+        fi
+    else
+        echo "Direct URL unavailable; falling back to yt-dlp stdout pipe ..."
+        USE_YTDLP_PIPE=1
     fi
-    VURL="${URLS[0]}"
-    if [ "${#URLS[@]}" -ge 2 ]; then
-        AURL="${URLS[1]}"
-    fi
+fi
+
+echo "Playing on DRM/KMS (layout=$LAYOUT, pipe=${IN_W}x${IN_H}). Press Ctrl+C to stop."
+
+if [ "$USE_YTDLP_PIPE" -eq 1 ]; then
+    FF_OUT=(-map 0:v:0 -vf "scale=${IN_W}:${IN_H}:flags=fast_bilinear,fps=30" -f rawvideo -pix_fmt bgr0 pipe:1)
+    [ "$AUDIO" -eq 1 ] && FF_OUT+=(-map 0:a:0? -f alsa default)
+    yt-dlp --no-playlist -f "b[height<=720]/best[height<=720]/b" -o - "$URL" \
+        | ffmpeg -hide_banner -loglevel warning -re -i pipe:0 "${FF_OUT[@]}" \
+        | "$BIN" "${DRM_ARGS[@]}"
+    exit 0
 fi
 
 FF_IN=(-hide_banner -loglevel warning -re)
@@ -107,10 +134,4 @@ if [ "$AUDIO" -eq 1 ]; then
     fi
 fi
 
-DRM_ARGS=(--in "${IN_W}x${IN_H}" --layout "$LAYOUT")
-[ -n "$CONNECTORS" ] && DRM_ARGS+=(--connectors "$CONNECTORS")
-[ -n "$MODE" ] && DRM_ARGS+=(--mode "$MODE")
-[ "$LABEL" -eq 1 ] && DRM_ARGS+=(--label)
-
-echo "Playing on DRM/KMS (layout=$LAYOUT, pipe=${IN_W}x${IN_H}). Press Ctrl+C to stop."
 ffmpeg "${FF_IN[@]}" "${FF_OUT[@]}" | "$BIN" "${DRM_ARGS[@]}"
