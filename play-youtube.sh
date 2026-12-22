@@ -8,12 +8,16 @@ LAYOUT="mirror"
 CONNECTORS=""
 MODE=""
 AUDIO=1
+IDENTIFY=0
+LABEL=0
 URL=""
 
 usage() {
     cat <<'EOF'
 Usage: ./play-youtube.sh [options] <youtube-url-or-video-file>
 Options:
+  --identify | --id                    Show huge connector names (DP-1..4) on each monitor (no URL needed)
+  --label                              Overlay connector name (DP-1..4) in top-left during video playback
   --layout mirror|grid|vstack|hstack   4-display layout (default: mirror)
   --connectors DP-1,DP-2,DP-3,DP-4     Output order (default: auto up to 4 connected)
   --mode 720x480|640x480|1280x720      DRM output mode (default: 480p)
@@ -24,14 +28,28 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --layout)     LAYOUT="${2:-}"; shift 2 ;;
-        --connectors) CONNECTORS="${2:-}"; shift 2 ;;
-        --mode)       MODE="${2:-}"; shift 2 ;;
-        --no-audio)   AUDIO=0; shift ;;
-        -h|--help)    usage ;;
-        *)            URL="$1"; shift ;;
+        --identify|--id) IDENTIFY=1; shift ;;
+        --label)         LABEL=1; shift ;;
+        --layout)        LAYOUT="${2:-}"; shift 2 ;;
+        --connectors)    CONNECTORS="${2:-}"; shift 2 ;;
+        --mode)          MODE="${2:-}"; shift 2 ;;
+        --no-audio)      AUDIO=0; shift ;;
+        -h|--help)       usage ;;
+        *)               URL="$1"; shift ;;
     esac
 done
+
+if [ ! -x "$BIN" ]; then
+    echo "Building $BIN ..."
+    make -C "$DIR" play
+fi
+
+if [ "$IDENTIFY" -eq 1 ]; then
+    DRM_ARGS=(--identify)
+    [ -n "$CONNECTORS" ] && DRM_ARGS+=(--connectors "$CONNECTORS")
+    [ -n "$MODE" ] && DRM_ARGS+=(--mode "$MODE")
+    exec "$BIN" "${DRM_ARGS[@]}"
+fi
 
 [ -n "$URL" ] || usage
 
@@ -41,11 +59,6 @@ for cmd in ffmpeg; do
         exit 1
     fi
 done
-
-if [ ! -x "$BIN" ]; then
-    echo "Building $BIN ..."
-    make -C "$DIR" play
-fi
 
 # Choose pipe decode size matched to layout (keeps 4-screen CPU load light at 480p)
 case "$LAYOUT" in
@@ -97,6 +110,7 @@ fi
 DRM_ARGS=(--in "${IN_W}x${IN_H}" --layout "$LAYOUT")
 [ -n "$CONNECTORS" ] && DRM_ARGS+=(--connectors "$CONNECTORS")
 [ -n "$MODE" ] && DRM_ARGS+=(--mode "$MODE")
+[ "$LABEL" -eq 1 ] && DRM_ARGS+=(--label)
 
 echo "Playing on DRM/KMS (layout=$LAYOUT, pipe=${IN_W}x${IN_H}). Press Ctrl+C to stop."
 ffmpeg "${FF_IN[@]}" "${FF_OUT[@]}" | "$BIN" "${DRM_ARGS[@]}"

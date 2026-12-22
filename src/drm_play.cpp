@@ -20,6 +20,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -146,6 +147,127 @@ bool readExact(int fd, uint8_t* dst, size_t nbytes) {
     return got == nbytes;
 }
 
+const uint8_t* getGlyph5x7(char c) {
+    static const uint8_t blank[7] = {0, 0, 0, 0, 0, 0, 0};
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    struct Entry { char ch; uint8_t rows[7]; };
+    static const Entry table[] = {
+        {'0', {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}},
+        {'1', {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}},
+        {'2', {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}},
+        {'3', {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}},
+        {'4', {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}},
+        {'5', {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}},
+        {'6', {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}},
+        {'7', {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}},
+        {'8', {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}},
+        {'9', {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}},
+        {'A', {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}},
+        {'B', {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}},
+        {'C', {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}},
+        {'D', {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}},
+        {'E', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}},
+        {'F', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}},
+        {'G', {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}},
+        {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}},
+        {'I', {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}},
+        {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}},
+        {'M', {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}},
+        {'N', {0x11,0x11,0x19,0x15,0x13,0x11,0x11}},
+        {'O', {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}},
+        {'P', {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}},
+        {'R', {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}},
+        {'S', {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}},
+        {'T', {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}},
+        {'U', {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}},
+        {'V', {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}},
+        {'X', {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}},
+        {'Z', {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}},
+        {'-', {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}},
+        {':', {0x00,0x04,0x04,0x00,0x04,0x04,0x00}},
+        {'@', {0x0E,0x11,0x17,0x15,0x17,0x10,0x0E}},
+        {'#', {0x0A,0x1F,0x0A,0x0A,0x1F,0x0A,0x00}},
+    };
+    for (const auto& e : table) {
+        if (e.ch == c) return e.rows;
+    }
+    return blank;
+}
+
+void drawTextScaled(uint32_t* dst, int dstW, int dstH, int stridePx,
+                    int x, int y, const std::string& text, int scale,
+                    uint32_t fg, bool fillBg = false, uint32_t bg = 0x00000000u) {
+    int textW = static_cast<int>(text.size()) * 6 * scale;
+    int textH = 7 * scale;
+    if (fillBg) {
+        int pad = scale * 2;
+        int x0 = std::max(0, x - pad);
+        int y0 = std::max(0, y - pad);
+        int x1 = std::min(dstW, x + textW + pad);
+        int y1 = std::min(dstH, y + textH + pad);
+        for (int py = y0; py < y1; ++py) {
+            uint32_t* row = dst + static_cast<size_t>(py) * static_cast<size_t>(stridePx);
+            for (int px = x0; px < x1; ++px) row[px] = bg;
+        }
+    }
+    int cx = x;
+    for (char c : text) {
+        const uint8_t* rows = getGlyph5x7(c);
+        for (int r = 0; r < 7; ++r) {
+            uint8_t bits = rows[r];
+            for (int col = 0; col < 5; ++col) {
+                if (!(bits & (1u << (4 - col)))) continue;
+                for (int sy = 0; sy < scale; ++sy) {
+                    int py = y + r * scale + sy;
+                    if (py < 0 || py >= dstH) continue;
+                    uint32_t* row = dst + static_cast<size_t>(py) * static_cast<size_t>(stridePx);
+                    for (int sx = 0; sx < scale; ++sx) {
+                        int px = cx + col * scale + sx;
+                        if (px >= 0 && px < dstW) row[px] = fg;
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+void drawIdentifyScreen(uint32_t* dst, int w, int h, int stridePx,
+                        const std::string& connName, int index, uint32_t vrefresh) {
+    // Clear black
+    for (int y = 0; y < h; ++y) {
+        std::memset(dst + static_cast<size_t>(y) * static_cast<size_t>(stridePx),
+                    0, static_cast<size_t>(w) * sizeof(uint32_t));
+    }
+    // Crisp 4px outer border (inset slightly so CRT overscan doesn't hide it completely)
+    int m = std::max(8, std::min(w, h) / 24);
+    for (int t = 0; t < 3; ++t) {
+        for (int x = m; x < w - m; ++x) {
+            dst[static_cast<size_t>(m + t) * stridePx + x] = 0x00FFFFFFu;
+            dst[static_cast<size_t>(h - 1 - m - t) * stridePx + x] = 0x00FFFFFFu;
+        }
+        for (int y = m; y < h - m; ++y) {
+            dst[static_cast<size_t>(y) * stridePx + (m + t)] = 0x00FFFFFFu;
+            dst[static_cast<size_t>(y) * stridePx + (w - 1 - m - t)] = 0x00FFFFFFu;
+        }
+    }
+
+    // Giant connector name centered on screen
+    int bigScale = std::max(4, std::min(w / (static_cast<int>(connName.size()) * 7 + 4), h / 14));
+    int bigW = static_cast<int>(connName.size()) * 6 * bigScale;
+    int bigH = 7 * bigScale;
+    drawTextScaled(dst, w, h, stridePx, (w - bigW) / 2, (h - bigH) / 2 - bigScale * 2,
+                   connName, bigScale, 0x00FFFFFFu);
+
+    // Sub-label: index + resolution
+    std::string sub = "#" + std::to_string(index + 1) + "  " +
+                      std::to_string(w) + "X" + std::to_string(h) + "@" + std::to_string(vrefresh) + "HZ";
+    int subScale = std::max(2, bigScale / 3);
+    int subW = static_cast<int>(sub.size()) * 6 * subScale;
+    drawTextScaled(dst, w, h, stridePx, (w - subW) / 2, (h + bigH) / 2 + subScale * 3,
+                   sub, subScale, 0x00C0C0C0u);
+}
+
 void blitSubRect(const uint32_t* src, int srcW, int srcH,
                  int subX, int subY, int subW, int subH,
                  uint32_t* dst, int dstW, int dstH, int dstStridePx,
@@ -216,6 +338,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> reqConns;
     int inW = 640, inH = 480;
     int modeW = 0, modeH = 0;
+    bool identifyOnly = false;
+    bool showLabel = false;
     WallLayout layout = WallLayout::Mirror;
 
     for (int i = 1; i < argc; ++i) {
@@ -227,6 +351,10 @@ int main(int argc, char** argv) {
             std::sscanf(argv[++i], "%dx%d", &inW, &inH);
         } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
             std::sscanf(argv[++i], "%dx%d", &modeW, &modeH);
+        } else if (std::strcmp(argv[i], "--identify") == 0 || std::strcmp(argv[i], "--id") == 0) {
+            identifyOnly = true;
+        } else if (std::strcmp(argv[i], "--label") == 0) {
+            showLabel = true;
         } else if (std::strcmp(argv[i], "--layout") == 0 && i + 1 < argc) {
             std::string l = argv[++i];
             if (l == "grid") layout = WallLayout::Grid2x2;
@@ -309,6 +437,36 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Standalone connector identification screen (no stdin video required)
+    if (identifyOnly) {
+        std::cerr << "Showing connector IDs on " << outputs.size()
+                  << " display(s). Press Ctrl+C to exit.\n";
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            auto& o = outputs[i];
+            auto& b = o.bufs[0];
+            int stridePx = static_cast<int>(b.stride / sizeof(uint32_t));
+            drawIdentifyScreen(reinterpret_cast<uint32_t*>(b.map),
+                               static_cast<int>(b.w), static_cast<int>(b.h),
+                               stridePx, o.name, static_cast<int>(i), o.mode.vrefresh);
+            drmModeSetCrtc(fd, o.crtcId, b.fbId, 0, 0, &o.connId, 1, &o.mode);
+            o.modeSet = true;
+        }
+        while (!gStop.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        for (auto& o : outputs) {
+            if (o.savedCrtc) {
+                drmModeSetCrtc(fd, o.savedCrtc->crtc_id, o.savedCrtc->buffer_id,
+                               o.savedCrtc->x, o.savedCrtc->y, &o.connId, 1, &o.savedCrtc->mode);
+                drmModeFreeCrtc(o.savedCrtc);
+            }
+            o.bufs[0].destroy(fd);
+            o.bufs[1].destroy(fd);
+        }
+        close(fd);
+        return 0;
+    }
+
     // Precompute sub-rect + X lookup table per output
     struct SubRect { int x, y, w, h; };
     std::vector<SubRect> subRects(outputs.size());
@@ -377,6 +535,14 @@ int main(int argc, char** argv) {
             blitSubRect(frameBuf.data(), inW, inH, sr.x, sr.y, sr.w, sr.h,
                         reinterpret_cast<uint32_t*>(b.map),
                         static_cast<int>(b.w), static_cast<int>(b.h), stridePx, o.srcXMap);
+
+            if (showLabel) {
+                int sc = std::max(2, static_cast<int>(b.h) / 140);
+                int pad = std::max(16, static_cast<int>(b.w) / 24);
+                drawTextScaled(reinterpret_cast<uint32_t*>(b.map),
+                               static_cast<int>(b.w), static_cast<int>(b.h), stridePx,
+                               pad, pad, o.name, sc, 0x00FFFFFFu, true, 0x00000000u);
+            }
 
             if (!o.modeSet) {
                 if (drmModeSetCrtc(fd, o.crtcId, b.fbId, 0, 0, &o.connId, 1, &o.mode) == 0) {
