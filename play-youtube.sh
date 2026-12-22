@@ -7,8 +7,10 @@ BIN="$DIR/build/drm-play"
 LAYOUT="mirror"
 CONNECTORS=""
 MODE=""
+BEZEL="0,0"
 AUDIO=1
 IDENTIFY=0
+ALIGN=0
 LABEL=0
 LOOP=0
 URL=""
@@ -17,10 +19,12 @@ usage() {
     cat <<'EOF'
 Usage: ./play-youtube.sh [options] <youtube-url-or-video-file>
 Options:
-  --identify | --id                    Show huge connector names (DP-1..4) on each monitor (no URL needed)
-  --label                              Overlay connector name (DP-1..4) in top-left during video playback
+  --identify | --id                    Show huge connector names (DP-1..4) on each monitor
+  --align                              Show wall-spanning X-diagonals & circle to calibrate --bezel
+  --bezel X,Y                          Bezel gap ratio vs 1 screen (e.g. --bezel 0.25,0.35)
+  --label                              Overlay connector name (DP-1..4) in top-left during playback
   --layout mirror|grid|vstack|hstack   4-display layout (default: mirror)
-  --connectors DP-1,DP-2,DP-3,DP-4     Output order (default: auto up to 4 connected)
+  --connectors DP-2,DP-4,DP-1,DP-3     Output order (default: auto up to 4 connected)
   --mode 720x480|640x480|1280x720      DRM output mode (default: 480p)
   --loop                               Loop playback until Ctrl+C
   --no-audio                           Disable ALSA audio output
@@ -31,6 +35,8 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
         --identify|--id) IDENTIFY=1; shift ;;
+        --align)         ALIGN=1; shift ;;
+        --bezel)         BEZEL="${2:-0,0}"; shift 2 ;;
         --label)         LABEL=1; shift ;;
         --loop)          LOOP=1; shift ;;
         --layout)        LAYOUT="${2:-}"; shift 2 ;;
@@ -47,8 +53,10 @@ if [ ! -x "$BIN" ]; then
     make -C "$DIR" play
 fi
 
-if [ "$IDENTIFY" -eq 1 ]; then
-    DRM_ARGS=(--identify)
+if [ "$IDENTIFY" -eq 1 ] || [ "$ALIGN" -eq 1 ]; then
+    DRM_ARGS=(--layout "$LAYOUT" --bezel "$BEZEL")
+    [ "$IDENTIFY" -eq 1 ] && DRM_ARGS+=(--identify)
+    [ "$ALIGN" -eq 1 ] && DRM_ARGS+=(--align)
     [ -n "$CONNECTORS" ] && DRM_ARGS+=(--connectors "$CONNECTORS")
     [ -n "$MODE" ] && DRM_ARGS+=(--mode "$MODE")
     exec "$BIN" "${DRM_ARGS[@]}"
@@ -68,7 +76,7 @@ case "$LAYOUT" in
     *)      IN_W=640;  IN_H=480  ;;
 esac
 
-DRM_ARGS=(--in "${IN_W}x${IN_H}" --layout "$LAYOUT")
+DRM_ARGS=(--in "${IN_W}x${IN_H}" --layout "$LAYOUT" --bezel "$BEZEL")
 [ -n "$CONNECTORS" ] && DRM_ARGS+=(--connectors "$CONNECTORS")
 [ -n "$MODE" ] && DRM_ARGS+=(--mode "$MODE")
 [ "$LABEL" -eq 1 ] && DRM_ARGS+=(--label)
@@ -102,10 +110,10 @@ FF_IN=(-hide_banner -loglevel warning -re)
 [ "$LOOP" -eq 1 ] && FF_IN+=(-stream_loop -1)
 FF_IN+=(-i "$MEDIA_FILE")
 
-FF_OUT=(-map 0:v:0 -vf "scale=${IN_W}:${IN_H}:flags=fast_bilinear,fps=30" -f rawvideo -pix_fmt bgr0 pipe:1)
+FF_OUT=(-map 0:v:0 -vf "scale=${IN_W}:${IN_H}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${IN_W}:${IN_H},fps=30" -f rawvideo -pix_fmt bgr0 pipe:1)
 if [ "$AUDIO" -eq 1 ]; then
     FF_OUT+=(-map 0:a:0? -f alsa default)
 fi
 
-echo "Playing on DRM/KMS (layout=$LAYOUT, pipe=${IN_W}x${IN_H}). Press Ctrl+C to stop."
+echo "Playing on DRM/KMS (layout=$LAYOUT, bezel=$BEZEL, pipe=${IN_W}x${IN_H}). Press Ctrl+C to stop."
 ffmpeg "${FF_IN[@]}" "${FF_OUT[@]}" | "$BIN" "${DRM_ARGS[@]}"

@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -268,6 +269,98 @@ void drawIdentifyScreen(uint32_t* dst, int w, int h, int stridePx,
                    sub, subScale, 0x00C0C0C0u);
 }
 
+struct SubRect {
+    int x = 0, y = 0, w = 1, h = 1;
+    // Normalized UV coordinates inside the unified multi-screen virtual canvas (0..1)
+    float u0 = 0.0f, u1 = 1.0f;
+    float v0 = 0.0f, v1 = 1.0f;
+};
+
+void computeLayoutRects(WallLayout layout, int nOut, int inW, int inH,
+                        float bezelX, float bezelY, std::vector<SubRect>& outRects) {
+    outRects.resize(static_cast<size_t>(nOut));
+    float bx = std::max(0.0f, std::min(1.5f, bezelX));
+    float by = std::max(0.0f, std::min(1.5f, bezelY));
+
+    for (int i = 0; i < nOut; ++i) {
+        float u0 = 0.0f, u1 = 1.0f, v0 = 0.0f, v1 = 1.0f;
+        if (layout == WallLayout::Grid2x2) {
+            int col = i % 2;
+            int row = (i / 2) % 2;
+            float totalW = 2.0f + bx;
+            float totalH = 2.0f + by;
+            u0 = (col == 0) ? 0.0f : ((1.0f + bx) / totalW);
+            u1 = (col == 0) ? (1.0f / totalW) : 1.0f;
+            v0 = (row == 0) ? 0.0f : ((1.0f + by) / totalH);
+            v1 = (row == 0) ? (1.0f / totalH) : 1.0f;
+        } else if (layout == WallLayout::VStack) {
+            float totalH = static_cast<float>(nOut) + static_cast<float>(std::max(0, nOut - 1)) * by;
+            float top = static_cast<float>(i) * (1.0f + by);
+            v0 = top / totalH;
+            v1 = (top + 1.0f) / totalH;
+        } else if (layout == WallLayout::HStack) {
+            float totalW = static_cast<float>(nOut) + static_cast<float>(std::max(0, nOut - 1)) * bx;
+            float left = static_cast<float>(i) * (1.0f + bx);
+            u0 = left / totalW;
+            u1 = (left + 1.0f) / totalW;
+        }
+
+        int x0 = std::max(0, std::min(inW - 1, static_cast<int>(std::lround(u0 * inW))));
+        int x1 = std::max(x0 + 1, std::min(inW, static_cast<int>(std::lround(u1 * inW))));
+        int y0 = std::max(0, std::min(inH - 1, static_cast<int>(std::lround(v0 * inH))));
+        int y1 = std::max(y0 + 1, std::min(inH, static_cast<int>(std::lround(v1 * inH))));
+        outRects[static_cast<size_t>(i)] = SubRect{x0, y0, x1 - x0, y1 - y0, u0, u1, v0, v1};
+    }
+}
+
+void drawAlignWallScreen(uint32_t* dst, int w, int h, int stridePx,
+                         const SubRect& sr, const std::string& connName, int index) {
+    for (int y = 0; y < h; ++y) {
+        std::memset(dst + static_cast<size_t>(y) * static_cast<size_t>(stridePx),
+                    0, static_cast<size_t>(w) * sizeof(uint32_t));
+    }
+
+    // Outer 2px border of each display
+    for (int t = 0; t < 2; ++t) {
+        for (int x = 0; x < w; ++x) {
+            dst[static_cast<size_t>(t) * stridePx + x] = 0x00808080u;
+            dst[static_cast<size_t>(h - 1 - t) * stridePx + x] = 0x00808080u;
+        }
+        for (int y = 0; y < h; ++y) {
+            dst[static_cast<size_t>(y) * stridePx + t] = 0x00808080u;
+            dst[static_cast<size_t>(y) * stridePx + (w - 1 - t)] = 0x00808080u;
+        }
+    }
+
+    // Draw continuous wall-spanning X-diagonals + big center circle in unified UV space (0..1)
+    for (int y = 0; y < h; ++y) {
+        float v = sr.v0 + (static_cast<float>(y) + 0.5f) / static_cast<float>(h) * (sr.v1 - sr.v0);
+        uint32_t* row = dst + static_cast<size_t>(y) * static_cast<size_t>(stridePx);
+        for (int x = 0; x < w; ++x) {
+            float u = sr.u0 + (static_cast<float>(x) + 0.5f) / static_cast<float>(w) * (sr.u1 - sr.u0);
+
+            bool onDiag1 = std::abs(u - v) < 0.006f;
+            bool onDiag2 = std::abs(u - (1.0f - v)) < 0.006f;
+            float du = u - 0.5f;
+            float dv = v - 0.5f;
+            float r = std::sqrt(du * du + dv * dv);
+            bool onCircle = std::abs(r - 0.36f) < 0.006f;
+            bool onCross = (std::abs(u - 0.5f) < 0.003f) || (std::abs(v - 0.5f) < 0.003f);
+
+            if (onDiag1 || onDiag2 || onCircle) {
+                row[x] = 0x00FFFFFFu;
+            } else if (onCross) {
+                row[x] = 0x00A0A0A0u;
+            }
+        }
+    }
+
+    int sc = std::max(3, h / 110);
+    int pad = std::max(20, w / 20);
+    drawTextScaled(dst, w, h, stridePx, pad, pad,
+                   connName + " #" + std::to_string(index + 1), sc, 0x00FFFFFFu, true, 0x00000000u);
+}
+
 void blitSubRect(const uint32_t* src, int srcW, int srcH,
                  int subX, int subY, int subW, int subH,
                  uint32_t* dst, int dstW, int dstH, int dstStridePx,
@@ -338,7 +431,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> reqConns;
     int inW = 640, inH = 480;
     int modeW = 0, modeH = 0;
+    float bezelX = 0.0f, bezelY = 0.0f;
     bool identifyOnly = false;
+    bool alignOnly = false;
     bool showLabel = false;
     WallLayout layout = WallLayout::Mirror;
 
@@ -351,8 +446,15 @@ int main(int argc, char** argv) {
             std::sscanf(argv[++i], "%dx%d", &inW, &inH);
         } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
             std::sscanf(argv[++i], "%dx%d", &modeW, &modeH);
+        } else if (std::strcmp(argv[i], "--bezel") == 0 && i + 1 < argc) {
+            float bx = 0.0f, by = 0.0f;
+            int n = std::sscanf(argv[++i], "%f,%f", &bx, &by);
+            if (n == 2) { bezelX = bx; bezelY = by; }
+            else if (n == 1) { bezelX = bx; bezelY = bx; }
         } else if (std::strcmp(argv[i], "--identify") == 0 || std::strcmp(argv[i], "--id") == 0) {
             identifyOnly = true;
+        } else if (std::strcmp(argv[i], "--align") == 0) {
+            alignOnly = true;
         } else if (std::strcmp(argv[i], "--label") == 0) {
             showLabel = true;
         } else if (std::strcmp(argv[i], "--layout") == 0 && i + 1 < argc) {
@@ -437,17 +539,26 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Standalone connector identification screen (no stdin video required)
-    if (identifyOnly) {
-        std::cerr << "Showing connector IDs on " << outputs.size()
-                  << " display(s). Press Ctrl+C to exit.\n";
+    // Standalone connector identification / bezel alignment test screen (no stdin video required)
+    if (identifyOnly || alignOnly) {
+        std::vector<SubRect> alignRects;
+        computeLayoutRects(layout, static_cast<int>(outputs.size()), inW, inH, bezelX, bezelY, alignRects);
+        std::cerr << (alignOnly ? "Showing bezel alignment grid" : "Showing connector IDs")
+                  << " on " << outputs.size() << " display(s) (bezel=" << bezelX << "," << bezelY
+                  << "). Press Ctrl+C to exit.\n";
         for (size_t i = 0; i < outputs.size(); ++i) {
             auto& o = outputs[i];
             auto& b = o.bufs[0];
             int stridePx = static_cast<int>(b.stride / sizeof(uint32_t));
-            drawIdentifyScreen(reinterpret_cast<uint32_t*>(b.map),
-                               static_cast<int>(b.w), static_cast<int>(b.h),
-                               stridePx, o.name, static_cast<int>(i), o.mode.vrefresh);
+            if (alignOnly) {
+                drawAlignWallScreen(reinterpret_cast<uint32_t*>(b.map),
+                                    static_cast<int>(b.w), static_cast<int>(b.h),
+                                    stridePx, alignRects[i], o.name, static_cast<int>(i));
+            } else {
+                drawIdentifyScreen(reinterpret_cast<uint32_t*>(b.map),
+                                   static_cast<int>(b.w), static_cast<int>(b.h),
+                                   stridePx, o.name, static_cast<int>(i), o.mode.vrefresh);
+            }
             drmModeSetCrtc(fd, o.crtcId, b.fbId, 0, 0, &o.connId, 1, &o.mode);
             o.modeSet = true;
         }
@@ -467,25 +578,12 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Precompute sub-rect + X lookup table per output
-    struct SubRect { int x, y, w, h; };
-    std::vector<SubRect> subRects(outputs.size());
+    // Precompute bezel-compensated sub-rect + X lookup table per output
+    std::vector<SubRect> subRects;
     const int nOut = static_cast<int>(outputs.size());
+    computeLayoutRects(layout, nOut, inW, inH, bezelX, bezelY, subRects);
     for (int i = 0; i < nOut; ++i) {
-        SubRect sr{0, 0, inW, inH};
-        if (layout == WallLayout::Grid2x2) {
-            int col = i % 2;
-            int row = (i / 2) % 2;
-            sr = {col * (inW / 2), row * (inH / 2), std::max(1, inW / 2), std::max(1, inH / 2)};
-        } else if (layout == WallLayout::VStack) {
-            int sliceH = std::max(1, inH / nOut);
-            sr = {0, i * sliceH, inW, sliceH};
-        } else if (layout == WallLayout::HStack) {
-            int sliceW = std::max(1, inW / nOut);
-            sr = {i * sliceW, 0, sliceW, inH};
-        }
-        subRects[static_cast<size_t>(i)] = sr;
-
+        const auto& sr = subRects[static_cast<size_t>(i)];
         auto& o = outputs[static_cast<size_t>(i)];
         int dw = static_cast<int>(o.mode.hdisplay);
         o.srcXMap.resize(static_cast<size_t>(dw));
